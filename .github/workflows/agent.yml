@@ -679,7 +679,9 @@ jobs:
             gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label agent-failed
           else
             # A retry that succeeded clears an earlier failure.
-            gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --remove-label agent-failed >/dev/null 2>&1 || true
+            if ! out=$(gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --remove-label agent-failed 2>&1); then
+              grep -qi "not found" <<< "$out" || echo "::warning::could not clear agent-failed: $out"
+            fi
           fi
 
   publish:
