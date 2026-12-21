@@ -1,0 +1,602 @@
+# Claude Code working on issues and PRs, unattended, as rebase-deckhand[bot],
+# for the repositories of this organization (edouard/aiops#103). Not triggered
+# here: each repository calls it from a short .github/workflows/claude.yml
+# with its own setup and the sibling repositories (the organization's private
+# gems) a task may need to change.
+#
+# The same file lives in a public deckhand repository of each organization
+# (Trackberry/deckhand, webtranslateit/deckhand, Rebase-Capital/deckhand),
+# public so public repositories can call it, and one per organization because
+# a reusable workflow reaches self-hosted runners and `secrets: inherit` only
+# within its own organization. Keep the three identical.
+#
+# Two ways in, the same in every repository:
+#   day    a comment that mentions @claude on an issue or a PR, written by the
+#          login in the variable CLAUDE_TRIGGER_LOGIN;
+#   night  aiops (checks/night_queue.py) adds `in-progress` to an issue labelled
+#          `agent`, as the App bot in the variable AGENT_QUEUE_BOT (with its
+#          [bot] suffix). The last step takes `agent` and `in-progress` off
+#          again, adding `agent-failed` when the run did not succeed.
+# Never on aiops-error issues or aiops-fix/* PRs: they quote production text
+# anyone can write, and aiops-fix.yml keeps their code from running with
+# secrets until a human has read it.
+#
+# Jobs:
+#   siblings  (GitHub-hosted, only when the caller names siblings) clones them
+#             with AGENT_REPO_TOKEN and hands them over as an artifact, with
+#             the commit each was cloned at, so that token never reaches the
+#             agent runner.
+#   claude    (agent-runner, the Mac mini; ubuntu-latest in a public
+#             repository) installs gems, runs the caller's
+#             setup, snapshots the siblings, and runs Claude, who may edit them
+#             in ../siblings. What changed since the snapshot leaves as patches
+#             (an artifact), so setup's own changes (a lockfile gaining the
+#             runner's platform) never do. The caller's own branch is pushed by
+#             the action as rebase-deckhand[bot] (the Claude App without the
+#             DECKHAND_* secrets).
+#   publish   (GitHub-hosted, only when a sibling changed) applies each patch
+#             to the commit the siblings job cloned, refuses one that touches
+#             CI or agent configuration, pushes it to a new
+#             claude/<repo>-<number> branch with AGENT_REPO_TOKEN (never an
+#             existing branch, never forced), and comments the compare links on
+#             the issue. No PR is opened: as for the caller's own branch, a
+#             human opens it, so no CI runs code nobody has looked at, except
+#             where CI runs on every push (the webtranslateit repositories).
+#
+# What Claude can do on the runner: it edits files and runs tests, and a test
+# is Ruby it may have written, so the shell allowlist keeps an honest run on
+# track and is not a boundary. Secrets are scrubbed from the processes it
+# starts, and the gem credential is only in the gem step, which installs from
+# the default branch. Each organization has its own macOS user on the runner,
+# so a run here cannot reach the other organization's runner, but the runner is
+# persistent: something an earlier run left behind (a process, a poisoned
+# ~/.gemrc) could read the gem credential during a later gem step. Keep that
+# credential to read:packages, and move to an ephemeral runner when possible.
+# The deckhand App's private key passes through the token step on this
+# runner, and it can mint a token for every installation of the App (all three
+# organizations), so a leftover process in one organization's runner user could
+# take write access to the others' repositories: the per-user isolation above
+# does not cover it. Rotate the key if a run is ever suspect.
+# The checkout holds the agent's push token for the caller, and the
+# default branches have no branch protection on this plan: code a run executes
+# could push to them. Callers pin this file's default branch, so whoever can
+# push there controls what every caller runs with its secrets.
+#
+# Setup, per repository (org secrets and variables reach only public
+# repositories on the free plan): secrets CLAUDE_CODE_OAUTH_TOKEN (claude
+# setup-token), DECKHAND_APP_ID and DECKHAND_PRIVATE_KEY (the rebase-deckhand
+# App, installed on the repository) and, for siblings, AGENT_REPO_TOKEN
+# (fine-grained, Contents read/write on the private Ruby repositories);
+# variables CLAUDE_TRIGGER_LOGIN and AGENT_QUEUE_BOT.
+name: Claude agent
+
+on:
+  workflow_call:
+    inputs:
+      setup:
+        description: Shell run in the checkout after the gems, before Claude (test databases, assets). No secrets.
+        type: string
+        default: ""
+      allowed_tools:
+        description: Extra --allowedTools entries for this repository, comma-separated.
+        type: string
+        default: ""
+      siblings:
+        description: Space-separated repositories of this organization Claude may change alongside this one (../siblings/<name>).
+        type: string
+        default: ""
+      gem_credential:
+        description: "How bundler reaches the organization's GitHub Packages: none, packages-token (x-access-token:PACKAGES_TOKEN), github-token (x-access-token:GITHUB_TOKEN), personal-access-token (PERSONAL_ACCESS_TOKEN as is)."
+        type: string
+        default: none
+
+permissions: {}
+
+jobs:
+  siblings:
+    if: >-
+      (
+        inputs.siblings != '' &&
+        vars.CLAUDE_TRIGGER_LOGIN != '' &&
+        github.event.sender.login == vars.CLAUDE_TRIGGER_LOGIN &&
+        (
+          (
+            github.event_name == 'issue_comment' &&
+            contains(github.event.comment.body, '@claude') &&
+            !contains(github.event.issue.labels.*.name, 'aiops-error')
+          ) || (
+            github.event_name == 'pull_request_review_comment' &&
+            contains(github.event.comment.body, '@claude') &&
+            !startsWith(github.event.pull_request.head.ref, 'aiops-fix/')
+          ) || (
+            github.event_name == 'pull_request_review' &&
+            contains(github.event.review.body, '@claude') &&
+            !startsWith(github.event.pull_request.head.ref, 'aiops-fix/')
+          )
+        )
+      ) || (
+        inputs.siblings != '' &&
+        github.event_name == 'issues' &&
+        github.event.label.name == 'in-progress' &&
+        vars.AGENT_QUEUE_BOT != '' &&
+        github.event.sender.login == vars.AGENT_QUEUE_BOT &&
+        contains(github.event.issue.labels.*.name, 'agent') &&
+        !contains(github.event.issue.labels.*.name, 'aiops-error')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      shas: ${{ steps.clone.outputs.shas }}
+    steps:
+      # Artifacts of a public repository's runs can be downloaded by anyone
+      # signed in to GitHub, and this one carries private siblings.
+      - name: Not a public repository
+        if: ${{ !github.event.repository.private }}
+        run: |
+          echo "::error::siblings are not allowed in a public repository (the artifact would expose them)"
+          exit 1
+
+      - name: Clone the siblings
+        id: clone
+        env:
+          TOKEN: ${{ secrets.AGENT_REPO_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          SIBLINGS: ${{ inputs.siblings }}
+        run: |
+          [ -n "$TOKEN" ] || { echo "::error::AGENT_REPO_TOKEN is not set"; exit 1; }
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          mkdir -p "$RUNNER_TEMP/siblings"
+          shas=""
+          for name in $SIBLINGS; do
+            case "$name" in *[!A-Za-z0-9._-]*) echo "::error::bad sibling name $name"; exit 1 ;; esac
+            # The header is passed per command, never written to .git/config.
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+              clone --quiet --depth 50 "https://github.com/$OWNER/$name.git" "$RUNNER_TEMP/siblings/$name"
+            shas="$shas $name=$(git -C "$RUNNER_TEMP/siblings/$name" rev-parse HEAD)"
+          done
+          echo "shas=${shas# }" >> "$GITHUB_OUTPUT"
+          tar -czf "$RUNNER_TEMP/siblings.tgz" -C "$RUNNER_TEMP" siblings
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: siblings
+          path: ${{ runner.temp }}/siblings.tgz
+          retention-days: 1
+
+  claude:
+    needs: siblings
+    # The gate again, without the siblings condition, and only once the
+    # siblings job succeeded or had nothing to do.
+    if: >-
+      always() && (needs.siblings.result == 'success' || needs.siblings.result == 'skipped') &&
+      (
+        (
+          vars.CLAUDE_TRIGGER_LOGIN != '' &&
+          github.event.sender.login == vars.CLAUDE_TRIGGER_LOGIN &&
+          (
+            (
+              github.event_name == 'issue_comment' &&
+              contains(github.event.comment.body, '@claude') &&
+              !contains(github.event.issue.labels.*.name, 'aiops-error')
+            ) || (
+              github.event_name == 'pull_request_review_comment' &&
+              contains(github.event.comment.body, '@claude') &&
+              !startsWith(github.event.pull_request.head.ref, 'aiops-fix/')
+            ) || (
+              github.event_name == 'pull_request_review' &&
+              contains(github.event.review.body, '@claude') &&
+              !startsWith(github.event.pull_request.head.ref, 'aiops-fix/')
+            )
+          )
+        ) || (
+          github.event_name == 'issues' &&
+          github.event.label.name == 'in-progress' &&
+          vars.AGENT_QUEUE_BOT != '' &&
+          github.event.sender.login == vars.AGENT_QUEUE_BOT &&
+          contains(github.event.issue.labels.*.name, 'agent') &&
+          !contains(github.event.issue.labels.*.name, 'aiops-error')
+        )
+      )
+    # Private repositories on the organization's agent runner (the Mac mini);
+    # public ones on ubuntu-latest: org runner groups refuse them, their
+    # minutes are free, and nothing a stranger can reach touches the Mac.
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "agent-runner"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    # Job level, so the runs that skip never enter the group and cannot cancel
+    # a pending one. One run per issue or PR at a time.
+    concurrency:
+      group: claude-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+      packages: read
+    env:
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+      # A step's if: can't read secrets; this says whether deckhand is set up.
+      HAS_DECKHAND: ${{ secrets.DECKHAND_APP_ID != '' && secrets.DECKHAND_PRIVATE_KEY != '' }}
+      DISABLE_SPRING: "1"
+      # The Mac mini also runs interactive Claude sessions.
+      PARALLEL_WORKERS: "2"
+    outputs:
+      patches: ${{ steps.patches.outputs.any }}
+    steps:
+      # A comment on a PR carries no branch name: look it up before anything
+      # of the PR's runs.
+      - name: Not an aiops-fix PR
+        id: pr
+        if: github.event_name == 'issue_comment' && github.event.issue.pull_request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.issue.number }}
+        run: |
+          read -r head sha user headrepo < <(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '"\(.head.ref) \(.head.sha) \(.user.login) \(.head.repo.full_name // "?")"')
+          # A fork's code would run here (tests, Gemfile) with this job's
+          # tokens; in a public repository anyone can open one.
+          if [ "$headrepo" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::@claude does not run on PRs from forks ($headrepo)"; exit 1
+          fi
+          case "$head" in
+            aiops-fix/*) echo "::error::@claude does not run on aiops-fix PRs ($head)"; exit 1 ;;
+          esac
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          # A Dependabot PR nobody else has committed to: install its gem
+          # versions (Dependabot wrote its Gemfile), so a fix run tests them.
+          authors=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/commits?per_page=100" --jq '[.[].author.login // "?"] | unique | join(" ")')
+          if [ "$user" = "dependabot[bot]" ] && [ "$authors" = "dependabot[bot]" ] && [ "${head#dependabot/bundler/}" != "$head" ]; then
+            echo "gem_ref=$sha" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The default branch, not the PR: the gem step evaluates the Gemfile
+      # with the gem credential set (except on a Dependabot-only PR, above).
+      # The action switches to the PR's branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.pr.outputs.gem_ref || github.event.repository.default_branch }}
+          fetch-depth: 50
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.siblings != ''
+        with:
+          name: siblings
+          path: ${{ runner.temp }}
+
+      # A fresh ubuntu-latest has neither mise nor the project's Ruby. mise is
+      # installed without tools (it reads no .ruby-version by default), so
+      # `mise exec --`, which the steps and the allow list use, runs commands
+      # with setup-ruby's Ruby on PATH.
+      - name: mise (public repository)
+        if: ${{ !github.event.repository.private }}
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          # Pinned: a later mise could start reading .ruby-version again and
+          # build Ruby from source instead of using setup-ruby's.
+          version: 2026.12.14
+          install: false
+          cache: false
+
+      - name: Ruby (public repository)
+        if: ${{ !github.event.repository.private && hashFiles('.ruby-version') != '' }}
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: .ruby-version
+
+      - name: Siblings in ../siblings
+        if: inputs.siblings != ''
+        run: |
+          rm -rf ../siblings
+          tar -xzf "$RUNNER_TEMP/siblings.tgz" -C ..
+          ls ../siblings
+
+      - name: Install gems
+        env:
+          CREDENTIAL: ${{ inputs.gem_credential }}
+          PACKAGES_TOKEN: ${{ inputs.gem_credential == 'packages-token' && secrets.PACKAGES_TOKEN || '' }}
+          PERSONAL_ACCESS_TOKEN: ${{ inputs.gem_credential == 'personal-access-token' && secrets.PERSONAL_ACCESS_TOKEN || '' }}
+          GITHUB_PACKAGES_TOKEN: ${{ inputs.gem_credential == 'github-token' && github.token || '' }}
+          SIBLINGS: ${{ inputs.siblings }}
+        run: |
+          case "$CREDENTIAL" in
+            packages-token) export BUNDLE_RUBYGEMS__PKG__GITHUB__COM="x-access-token:$PACKAGES_TOKEN" ;;
+            github-token) export BUNDLE_RUBYGEMS__PKG__GITHUB__COM="x-access-token:$GITHUB_PACKAGES_TOKEN" ;;
+            personal-access-token) export BUNDLE_RUBYGEMS__PKG__GITHUB__COM="$PERSONAL_ACCESS_TOKEN" ;;
+            none) ;;
+            *) echo "::error::unknown gem_credential $CREDENTIAL"; exit 1 ;;
+          esac
+          # Each checkout's own .ruby-version (mise installs it if missing),
+          # else the runner user's global Ruby (mise use -g, set when the
+          # runner was provisioned).
+          for dir in . $(for s in $SIBLINGS; do echo "../siblings/$s"; done); do
+            [ -f "$dir/Gemfile" ] || continue
+            echo "::group::bundle install in $dir"
+            (cd "$dir" && mise install --yes >/dev/null && mise exec -- bundle install --jobs 4 --quiet)
+            echo "::endgroup::"
+          done
+
+      - name: Setup
+        if: inputs.setup != ''
+        env:
+          SETUP: ${{ inputs.setup }}
+        run: bash -eo pipefail -c "$SETUP"
+
+      # Engines among the siblings get their dummy app's test database, so
+      # Claude can run their tests too. Best effort.
+      - name: Sibling test databases
+        if: inputs.siblings != ''
+        env:
+          SIBLINGS: ${{ inputs.siblings }}
+        run: |
+          for s in $SIBLINGS; do
+            if [ -x "../siblings/$s/bin/rails" ] && [ -d "../siblings/$s/test/dummy" ]; then
+              (cd "../siblings/$s" && RAILS_ENV=test mise exec -- bin/rails app:db:prepare) || echo "::warning::no test database for $s"
+            fi
+          done
+
+      # Everything setup changed in a sibling goes into a local snapshot commit:
+      # the patches are what changed after it, Claude's work and nothing else.
+      - name: Snapshot the siblings
+        if: inputs.siblings != ''
+        env:
+          SIBLINGS: ${{ inputs.siblings }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/snapshots"
+          # Git settings Claude could plant in a sibling (core.fsmonitor,
+          # filters) would run in the patch step after it: record them here,
+          # and that step refuses to touch a sibling whose settings changed.
+          # (After Claude, ./ is only read through gh api: the action itself
+          # rewrites ./.git/config.)
+          gitstate() { find "$1/.git/config" "$1/.git/info" -type f -exec shasum {} + 2>/dev/null | sort; }
+          for s in $SIBLINGS; do
+            dir=../siblings/$s
+            git -C "$dir" add -A
+            git -C "$dir" -c user.name=agent -c user.email=agent@localhost -c core.hooksPath=/dev/null \
+              commit --quiet --no-verify --allow-empty -m "snapshot before Claude"
+            git -C "$dir" rev-parse HEAD > "$RUNNER_TEMP/snapshots/$s"
+            gitstate "$dir" > "$RUNNER_TEMP/snapshots/$s.gitstate"
+          done
+
+      - name: Branches before
+        run: |
+          git ls-remote --heads origin 'claude/*' | awk '{print $2}' | sort > "$RUNNER_TEMP/branches-before"
+
+      - name: Instructions and tools for siblings
+        id: prompt
+        env:
+          SIBLINGS: ${{ inputs.siblings }}
+        run: |
+          if [ -z "$SIBLINGS" ]; then
+            { echo "text="; echo "tools="; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tools=""
+          for s in $SIBLINGS; do
+            for c in status diff log show; do tools="$tools,Bash(git -C ../siblings/$s $c:*)"; done
+          done
+          echo "tools=$tools" >> "$GITHUB_OUTPUT"
+          # No double quotes, dollar signs, backticks or backslashes in this
+          # text: it is passed inside claude_args, which is parsed like a shell.
+          {
+            echo 'text<<EOF_PROMPT'
+            echo "Sibling repositories of this organization are checked out next to this one, in ../siblings/: $SIBLINGS. When the task needs a change in one of them (a private gem this repository uses), make it in that checkout and leave it uncommitted: after you finish, the workflow pushes it to a claude/ branch of that repository and links it on the issue. To test this repository against the edited gem, point its Gemfile entry at path ../siblings/NAME and run mise exec -- bundle install --prefer-local, for the test run only: put Gemfile and Gemfile.lock back as they were before you commit, because this repository's branch keeps the released version until the gem is released and bumped. In your final comment, say which siblings you changed and that the gem needs a release first. Never edit anything under .github in a sibling."
+            echo 'EOF_PROMPT'
+          } >> "$GITHUB_OUTPUT"
+
+      # deckhand: the agent's own GitHub identity (the rebase-deckhand App,
+      # one public App installed on each organization). Its token, narrowed to
+      # this repository, is what claude-code-action pushes, comments and
+      # signs commits with, so the work shows as rebase-deckhand[bot]. Without
+      # the DECKHAND_APP_ID / DECKHAND_PRIVATE_KEY secrets the step is skipped
+      # and the action falls back to the Claude App (claude[bot]).
+      - name: deckhand token
+        id: deckhand
+        if: env.HAS_DECKHAND == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.DECKHAND_APP_ID }}
+          private-key: ${{ secrets.DECKHAND_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+
+      - name: Claude
+        id: claude
+        uses: anthropics/claude-code-action@925afb53776cf1a2b738c6bdbed37b4d4000ef13 # v1.0.262
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Empty without deckhand: the action then gets its own Claude App
+          # token. Commits go through the API (use_commit_signing), so they are
+          # authored by the token's bot and need no git identity.
+          github_token: ${{ steps.deckhand.outputs.token }}
+          label_trigger: in-progress
+          allowed_bots: ${{ vars.AGENT_QUEUE_BOT }}
+          track_progress: true
+          # In a public repository anyone can comment: only the trigger
+          # login's, the night queue's and the agent's own comments reach
+          # the prompt (the issue body still does). Its run log is public too:
+          # never re-run it with debug logging, which prints every tool result.
+          include_comments_by_actor: ${{ !github.event.repository.private && format('{0},{1},rebase-deckhand[bot],claude[bot]', vars.CLAUDE_TRIGGER_LOGIN, vars.AGENT_QUEUE_BOT) || '' }}
+          # Commits go through the GitHub API and are signed for the Claude
+          # App (rebase-deckhand, or Claude without it): the dependency triage
+          # trusts an agent fix on a Dependabot PR only when its commit is
+          # verified and by one of those bots (an author name or email alone
+          # can be set by anyone).
+          use_commit_signing: true
+          # Rules for unattended work are in each repository's CLAUDE.md
+          # ("Working unattended"). Auto mode, as on the laptop: a classifier
+          # reviews every call the lists below don't settle (this overrides
+          # the action's acceptEdits, the last --permission-mode wins). The
+          # first run's init log should show permissionMode "auto"; if the
+          # account can't use it, the allow list still covers the routine
+          # work. In Trackberry#3104 every write and bin/rails call was
+          # refused (cause not pinned down), hence explicit Edit/Write rules
+          # for the checkout and ../siblings and the routine bin/rails tasks.
+          # Anything else (runner, other commands) goes to the classifier.
+          # Denied outright: WebFetch/WebSearch (issue text is untrusted;
+          # this does not stop curl, which is left to the classifier),
+          # editing .git (the steps after Claude run git with tokens, and
+          # also check .git/config is unchanged), destructive or interactive
+          # bin/rails tasks, Kamal, gem publishing.
+          claude_args: >-
+            --model claude-opus-5-5
+            --max-turns 300
+            --permission-mode auto
+            ${{ inputs.siblings != '' && '--add-dir ../siblings' || '' }}
+            --allowedTools "Task,Edit(./**),Write(./**),Edit(../siblings/**),Write(../siblings/**),Bash(mise exec -- bin/rails test:*),Bash(mise exec -- bin/rails generate:*),Bash(mise exec -- bin/rails db:migrate:*),Bash(mise exec -- bin/rails db:rollback:*),Bash(mise exec -- bin/rails db:test:prepare:*),Bash(mise exec -- bin/rails routes:*),Bash(mise exec -- bin/rails tailwindcss:build:*),Bash(mise exec -- bundle exec rake:*),Bash(mise exec -- bundle exec rspec:*),Bash(mise exec -- bundle exec ruby -Itest:*),Bash(mise exec -- bundle exec rubocop:*),Bash(mise exec -- bin/rubocop:*),Bash(mise exec -- bundle install:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)${{ steps.prompt.outputs.tools }}${{ inputs.allowed_tools != '' && format(',{0}', inputs.allowed_tools) || '' }}"
+            --disallowedTools "WebFetch,WebSearch,Bash(bin/kamal:*),Bash(mise exec -- bin/kamal:*),Bash(bundle exec kamal:*),Bash(mise exec -- bundle exec kamal:*),Bash(gem push:*),Bash(gem build:*),Bash(mise exec -- gem push:*),Bash(mise exec -- bundle exec rake release:*),Edit(./.git/**),Write(./.git/**),Edit(../siblings/*/.git/**),Write(../siblings/*/.git/**),Bash(mise exec -- bin/rails db:drop:*),Bash(mise exec -- bin/rails db:reset:*),Bash(mise exec -- bin/rails db:purge:*),Bash(mise exec -- bin/rails credentials:*),Bash(mise exec -- bin/rails dbconsole:*),Bash(mise exec -- bin/rails console:*),Bash(mise exec -- bin/rails server:*)"
+            ${{ steps.prompt.outputs.text != '' && format('--append-system-prompt "{0}"', steps.prompt.outputs.text) || '' }}
+
+      # What changed in each sibling since the snapshot (commits Claude made
+      # included) leaves as a patch; the publish job, not this one, holds a
+      # token that can push it. Git options pinned so the runner user's
+      # gitconfig cannot change the patch format.
+      - name: Sibling patches
+        id: patches
+        if: always() && inputs.siblings != '' && steps.claude.outcome == 'success'
+        env:
+          SIBLINGS: ${{ inputs.siblings }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/patches"
+          for s in $SIBLINGS; do
+            dir=../siblings/$s
+            snap=$(cat "$RUNNER_TEMP/snapshots/$s")
+            if ! diff -q <(find "$dir/.git/config" "$dir/.git/info" -type f -exec shasum {} + 2>/dev/null | sort) "$RUNNER_TEMP/snapshots/$s.gitstate" >/dev/null; then
+              echo "::error::$s: .git/config or .git/info changed during the run; its changes are not published"
+              exit 1
+            fi
+            git -C "$dir" -c core.fsmonitor=false add -A
+            if ! git -C "$dir" diff --cached --quiet "$snap"; then
+              git -C "$dir" -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.external= \
+                diff --cached --binary --no-renames --no-ext-diff --no-textconv "$snap" > "$RUNNER_TEMP/patches/$s.patch"
+              echo "$s: $(git -C "$dir" diff --cached --shortstat "$snap")"
+            fi
+          done
+          if ls "$RUNNER_TEMP/patches"/*.patch >/dev/null 2>&1; then echo "any=true" >> "$GITHUB_OUTPUT"; else echo "any=false" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.patches.outputs.any == 'true'
+        with:
+          name: sibling-patches
+          path: ${{ runner.temp }}/patches/
+          retention-days: 7
+
+      # A branch of this repository pushed with a Gemfile or Gemfile.lock still
+      # pointing at a sibling checkout would not build anywhere else: say so on
+      # the issue. New claude/ branches, and the PR's own branch.
+      - name: No sibling paths in this repository's branches
+        if: always() && inputs.siblings != '' && steps.claude.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          PR_HEAD: ${{ steps.pr.outputs.head || github.event.pull_request.head.ref }}
+        run: |
+          # Through the API, not git: Claude could have planted settings in
+          # ./.git/config that would run here, with GH_TOKEN in reach.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/claude/" --jq '.[].ref' | sort > "$RUNNER_TEMP/branches-after"
+          refs=$(comm -13 "$RUNNER_TEMP/branches-before" "$RUNNER_TEMP/branches-after")
+          [ -n "$PR_HEAD" ] && refs="$refs refs/heads/$PR_HEAD"
+          for ref in $refs; do
+            if for f in Gemfile Gemfile.lock; do gh api "repos/$GITHUB_REPOSITORY/contents/$f?ref=${ref#refs/heads/}" --jq .content 2>/dev/null | base64 -d 2>/dev/null; done | grep -q 'siblings/'; then
+              gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body "Heads-up: \`${ref#refs/heads/}\` still points Gemfile or Gemfile.lock at a sibling checkout (\`../siblings/\`). Put the released gem back before merging."
+            fi
+          done
+
+      - name: Out of the night queue
+        if: always() && github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+          OUTCOME: ${{ steps.claude.outcome }}
+        run: |
+          gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --remove-label agent --remove-label in-progress
+          if [ "$OUTCOME" != "success" ]; then
+            gh label create agent-failed -R "$GITHUB_REPOSITORY" --color B60205 \
+              --description "A night queue run did not finish; add agent to retry" 2>/dev/null || true
+            gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label agent-failed
+          fi
+
+  publish:
+    needs: [siblings, claude]
+    # The patches output is only true when Claude succeeded; a bookkeeping
+    # step failing after it does not hold the sibling work back.
+    if: always() && needs.claude.outputs.patches == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sibling-patches
+          path: ${{ runner.temp }}/patches
+
+      - name: Push each sibling's branch
+        env:
+          TOKEN: ${{ secrets.AGENT_REPO_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          SIBLINGS: ${{ inputs.siblings }}
+          SHAS: ${{ needs.siblings.outputs.shas }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          gitauth() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" "$@"; }
+          git config --global user.name "Claude (agent)"
+          git config --global user.email "agent@users.noreply.github.com"
+          # Paths whose change would run with the sibling's secrets or configure
+          # an agent or a developer's shell; matched case-insensitively, since
+          # a Mac checkout would read .Claude as .claude.
+          forbidden='^(\.github|\.claude|\.vscode|\.devcontainer)(/|$)|^(\.mcp\.json|\.envrc|mise\.toml|\.mise\.toml|\.tool-versions)$'
+          lines=""; pushed=0
+
+          publish_one() { # sibling, patch; prints the line for the comment
+            local s=$1 patch=$2 sha dir base branch bad
+            case " $SIBLINGS " in *" $s "*) ;; *) echo "not a sibling of $REPO, ignored"; return 1 ;; esac
+            sha=$(printf '%s\n' $SHAS | sed -n "s/^$s=//p")
+            [ -n "$sha" ] || { echo "no cloned commit recorded"; return 1; }
+            dir="$RUNNER_TEMP/push/$s"
+            git init --quiet "$dir"
+            git -C "$dir" remote add origin "https://github.com/$OWNER/$s.git"
+            gitauth -C "$dir" fetch --quiet --depth 1 origin "$sha" || { echo "could not fetch $sha"; return 1; }
+            base=$(gitauth -C "$dir" ls-remote --symref origin HEAD | sed -n 's#^ref: refs/heads/\([^[:space:]]*\).*#\1#p')
+            branch="claude/$REPO-$NUMBER"
+            if gitauth -C "$dir" ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+              branch="$branch-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            fi
+            git -C "$dir" checkout --quiet -b "$branch" FETCH_HEAD
+            git -C "$dir" apply --index "$patch" || { echo "the patch does not apply to $sha"; return 1; }
+            # The applied result, both sides of every rename.
+            bad=$(git -C "$dir" diff --cached --no-renames --name-only -z HEAD | tr '\0' '\n' | grep -iE "$forbidden" || true)
+            [ -z "$bad" ] || { echo "refused, it changes $(printf '`%s` ' $bad)"; return 1; }
+            if git -C "$dir" diff --cached --no-renames --raw HEAD | awk '$2 == "120000"' | grep -q .; then
+              echo "refused, it adds a symlink"; return 1
+            fi
+            git -C "$dir" commit --quiet --no-verify -m "Changes for $OWNER/$REPO#$NUMBER" \
+              -m "Made by Claude in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+            gitauth -C "$dir" push --quiet origin "HEAD:refs/heads/$branch" || { echo "push refused"; return 1; }
+            echo "[\`$branch\`]($GITHUB_SERVER_URL/$OWNER/$s/compare/$base...$branch?expand=1) ($(git -C "$dir" show --shortstat --format= HEAD | sed 's/^ //'))"
+          }
+
+          for patch in "$RUNNER_TEMP"/patches/*.patch; do
+            s=$(basename "$patch" .patch)
+            if out=$(publish_one "$s" "$patch" 2>&1 | tail -n 1) && [ "${out#\[}" != "$out" ]; then
+              lines="$lines"$'\n'"- \`$s\`: $out"; pushed=$((pushed + 1))
+            else
+              echo "::warning::$s: $out"
+              lines="$lines"$'\n'"- \`$s\`: not pushed, $out"
+            fi
+          done
+          if [ "$pushed" -gt 0 ]; then
+            head="Changes in sibling repositories, pushed as branches (open each PR from its link):"
+            tail="A gem changed here needs a release and a version bump before this repository's branch can use it."
+          else
+            head="Claude changed sibling repositories, but nothing was pushed:"
+            tail="The patches are in the run's sibling-patches artifact: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi
+          gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body "$head$lines"$'\n\n'"$tail"
