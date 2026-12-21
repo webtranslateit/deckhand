@@ -268,7 +268,7 @@ jobs:
       # A fresh ubuntu-latest has neither mise nor the project's Ruby. mise is
       # installed without tools (it reads no .ruby-version by default), so
       # `mise exec --`, which the steps and the allow list use, runs commands
-      # with setup-ruby's Ruby on PATH.
+      # with setup-ruby's Ruby on PATH (from .ruby-version, else the latest).
       - name: mise (public repository)
         if: ${{ !github.event.repository.private }}
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
@@ -280,10 +280,11 @@ jobs:
           cache: false
 
       - name: Ruby (public repository)
-        if: ${{ !github.event.repository.private && hashFiles('.ruby-version') != '' }}
+        if: ${{ !github.event.repository.private && (hashFiles('.ruby-version') != '' || hashFiles('Gemfile') != '') }}
         uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
-          ruby-version: .ruby-version
+          # A gem with no .ruby-version gets the latest Ruby.
+          ruby-version: ${{ hashFiles('.ruby-version') != '' && '.ruby-version' || 'ruby' }}
 
       - name: Siblings in ../siblings
         if: inputs.siblings != ''
