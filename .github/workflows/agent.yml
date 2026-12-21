@@ -16,7 +16,8 @@
 #   night  aiops (checks/night_queue.py) adds `in-progress` to an issue labelled
 #          `agent`, as the App bot in the variable AGENT_QUEUE_BOT (with its
 #          [bot] suffix). The last step takes `agent` and `in-progress` off
-#          again, adding `agent-failed` when the run did not succeed.
+#          again, adding `agent-failed` when the run did not succeed and
+#          removing it when a retry did.
 # Never on aiops-error issues or aiops-fix/* PRs: they quote production text
 # anyone can write, and aiops-fix.yml keeps their code from running with
 # secrets until a human has read it.
@@ -364,15 +365,36 @@ jobs:
         run: |
           git ls-remote --heads origin 'claude/*' | awk '{print $2}' | sort > "$RUNNER_TEMP/branches-before"
 
+      # A run on a PR in a repository with DECKHAND_PR_ARTIFACTS=true also
+      # writes a report the step after Claude publishes to the PR's Artifacts
+      # tab (a public preview). Private repositories only: the report quotes
+      # command output, and nothing masks secrets in it. The file stays out
+      # of git status here.
+      - name: Report file stays untracked
+        if: vars.DECKHAND_PR_ARTIFACTS == 'true' && env.HAS_DECKHAND == 'true' && github.event.repository.private && (steps.pr.outputs.head != '' || github.event.pull_request.number)
+        run: |
+          rm -rf .deckhand-report.md .deckhand-shots
+          for p in /.deckhand-report.md /.deckhand-shots/; do
+            grep -qxF "$p" .git/info/exclude 2>/dev/null || echo "$p" >> .git/info/exclude
+          done
+
+      # The PR's head as the agent starts: a formal review approves only
+      # this commit, and only if it is still the head when the report is out.
+      - name: Head before Claude
+        id: head
+        if: vars.DECKHAND_PR_REVIEWS == 'true' && (steps.pr.outputs.head != '' || github.event.pull_request.number)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '"sha=\(.head.sha)\nauthor=\(.user.login)"' >> "$GITHUB_OUTPUT"
+
       - name: Instructions and tools for siblings
         id: prompt
         env:
           SIBLINGS: ${{ inputs.siblings }}
+          ARTIFACT: ${{ vars.DECKHAND_PR_ARTIFACTS == 'true' && env.HAS_DECKHAND == 'true' && github.event.repository.private && (steps.pr.outputs.head != '' || github.event.pull_request.number != null) }}
         run: |
-          if [ -z "$SIBLINGS" ]; then
-            { echo "text="; echo "tools="; } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           tools=""
           for s in $SIBLINGS; do
             for c in status diff log show; do tools="$tools,Bash(git -C ../siblings/$s $c:*)"; done
@@ -380,9 +402,14 @@ jobs:
           echo "tools=$tools" >> "$GITHUB_OUTPUT"
           # No double quotes, dollar signs, backticks or backslashes in this
           # text: it is passed inside claude_args, which is parsed like a shell.
+          text=""
+          if [ "$ARTIFACT" = true ]; then
+            text="This run is on a pull request. Besides your final comment, write a full report for the reviewer as Markdown to the file .deckhand-report.md at the root of the checkout: what you were asked, what you checked and how (files read, commands run and their results, test results), what you changed and why, what you could not check, and your verdict. Never put environment variables, tokens, credentials or the contents of configuration files in it. Never commit that file or mention it in a commit: after you finish, the workflow publishes it to the Artifacts tab of the pull request, tied to its head commit. Keep it under 190 KB. When you changed something a user sees and the project has system tests (Capybara), take screenshots of the pages you changed, before and after when you can, with save_screenshot from a test you run, given an absolute path inside the folder .deckhand-shots at the root of the checkout (Rails.root.join of it, since a relative path lands under Capybara.save_path): at most 10 PNG or JPEG files under 9 MB each, named with letters, digits, dots, hyphens and underscores only and starting with a letter or digit, and reference each one in the report as a Markdown image with a relative path such as ./.deckhand-shots/after.png. Remove any test code you added only for the screenshots, and never commit the screenshots. Keep your final comment short: the verdict, what you changed, and that the full report is in the Artifacts tab."
+          fi
+          [ -z "$SIBLINGS" ] || text="${text:+$text }Sibling repositories of this organization are checked out next to this one, in ../siblings/: $SIBLINGS. When the task needs a change in one of them (a private gem this repository uses), make it in that checkout and leave it uncommitted: after you finish, the workflow pushes it to a claude/ branch of that repository and links it on the issue. To test this repository against the edited gem, point its Gemfile entry at path ../siblings/NAME and run mise exec -- bundle install --prefer-local, for the test run only: put Gemfile and Gemfile.lock back as they were before you commit, because this repository's branch keeps the released version until the gem is released and bumped. In your final comment, say which siblings you changed and that the gem needs a release first. Never edit anything under .github in a sibling."
           {
             echo 'text<<EOF_PROMPT'
-            echo "Sibling repositories of this organization are checked out next to this one, in ../siblings/: $SIBLINGS. When the task needs a change in one of them (a private gem this repository uses), make it in that checkout and leave it uncommitted: after you finish, the workflow pushes it to a claude/ branch of that repository and links it on the issue. To test this repository against the edited gem, point its Gemfile entry at path ../siblings/NAME and run mise exec -- bundle install --prefer-local, for the test run only: put Gemfile and Gemfile.lock back as they were before you commit, because this repository's branch keeps the released version until the gem is released and bumped. In your final comment, say which siblings you changed and that the gem needs a release first. Never edit anything under .github in a sibling."
+            echo "$text"
             echo 'EOF_PROMPT'
           } >> "$GITHUB_OUTPUT"
 
@@ -507,6 +534,137 @@ jobs:
             fi
           done
 
+      # The report the agent wrote (see Report file stays untracked), as the
+      # PR's deckhand-report artifact: one per PR, each run a new version.
+      # A regular file with one link only, so a symlink or hard link to a
+      # runner secret cannot be published.
+      - name: Publish the report as a PR artifact
+        if: always() && steps.claude.outcome == 'success' && steps.deckhand.outputs.token != '' && github.event.repository.private && vars.DECKHAND_PR_ARTIFACTS == 'true' && (steps.pr.outputs.head != '' || github.event.pull_request.number)
+        env:
+          GH_TOKEN: ${{ steps.deckhand.outputs.token }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          # Not what the agent may have planted: an empty gh config (a
+          # config.yml in ~/.config/gh could send the token to a socket) and
+          # no BASH_ENV. Like the steps after it, this still trusts PATH.
+          GH_CONFIG_DIR: ${{ runner.temp }}/gh-config-empty
+          BASH_ENV: ""
+          REVIEWS: ${{ vars.DECKHAND_PR_REVIEWS }}
+          HEAD_BEFORE: ${{ steps.head.outputs.sha }}
+          PR_AUTHOR: ${{ steps.head.outputs.author }}
+        run: |
+          mkdir -p "$GH_CONFIG_DIR"
+          pub="$RUNNER_TEMP/deckhand-publish"
+          rm -rf "$pub"; mkdir -p "$pub/.deckhand-shots"
+          f=.deckhand-report.md
+          # The checks guard against mistakes; the agent could write any
+          # file it can read into the report anyway.
+          if [ -z "$(find "$f" -maxdepth 0 -type f -links 1 -size +0 -size -200k 2>/dev/null)" ]; then
+            if [ -e "$f" ] || [ -L "$f" ]; then echo "::warning::$f is empty or not a plain file under 200 KB, not published"; else echo "No report written"; fi
+            rm -rf "$f" .deckhand-shots; exit 0
+          fi
+          cp -- "$f" "$pub/report.md"
+          # Screenshots: plain image files only (no SVG, which can carry
+          # script), at most 10, each under 10 MB.
+          attach=()
+          if [ -d .deckhand-shots ] && [ ! -L .deckhand-shots ]; then
+            while IFS= read -r shot; do
+              [ "${#attach[@]}" -lt 20 ] || { echo "::warning::more than 10 screenshots, the rest are left out"; break; }
+              name=$(basename "$shot")
+              cp -- "$shot" "$pub/.deckhand-shots/$name" || continue
+              attach+=(--attach ".deckhand-shots/$name")
+            done < <(LC_ALL=C find .deckhand-shots -maxdepth 1 -type f -links 1 -size +0 -size -9M \
+                       \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.webp' \) \
+                       -name '[A-Za-z0-9]*' ! -name '*[!A-Za-z0-9._-]*' | sort)
+            # Name what was left out: its image link stays broken in the report.
+            skipped=$(for n in .deckhand-shots/* .deckhand-shots/.[!.]*; do
+                        { [ -e "$n" ] || [ -L "$n" ]; } && [ ! -e "$pub/$n" ] && printf '%s ' "${n#.deckhand-shots/}"
+                      done; true)
+            [ -z "$skipped" ] || echo "::warning::screenshots left out (type, size, name or link): $skipped"
+          fi
+          rm -rf "$f" .deckhand-shots
+          # github/gh-pr-artifact, a pinned release checked by digest and
+          # fetched after the agent ran, so nothing it did can change it.
+          case "$(uname -s)-$(uname -m)" in
+            Darwin-arm64) asset=darwin-arm64 digest=2d78a22ed0d7ce54cf41495dc85196adc9649d4f31ee0d98555288acbb0d110e ;;
+            Darwin-x86_64) asset=darwin-amd64 digest=428b8d13ba2583bf202948091ce53803c68335eb7e1c5ffd25ec3e4a0a9c60e0 ;;
+            Linux-x86_64) asset=linux-amd64 digest=36d2307fb991d3752eb6c87ccfde1911288eb20faa1062cfdc5dc1a62990e126 ;;
+            Linux-aarch64) asset=linux-arm64 digest=f4baf31594981adeaeb0e0dabeb606382feb15697ee1dbe72c29ea3105227d21 ;;
+            *) asset="" ;;
+          esac
+          bin="$pub/gh-pr-artifact" why=""
+          if [ -z "$asset" ]; then
+            why="no gh-pr-artifact build for $(uname -s)-$(uname -m)"
+          elif ! gh release download v0.5.1 -R github/gh-pr-artifact -p "$asset" -O "$bin" ||
+               [ "$(shasum -a 256 "$bin" | cut -d' ' -f1)" != "$digest" ]; then
+            why="gh-pr-artifact v0.5.1 could not be downloaded or its digest did not match"
+          elif ! sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .head.sha); then
+            why="the PR's head commit could not be read"
+          fi
+          # The tool prints status, number, name, source, reason per artifact
+          # (tab-separated when piped) and exits nonzero when any upload
+          # failed, even if the artifact was saved: judge by the status line.
+          tab=$(printf '\t')
+          publish() { # extra args: the --attach list, or none
+            (cd "$pub" && "$bin" publish "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$NUMBER" \
+               --name deckhand-report --body-file report.md --commit "$sha" "$@" 2>"$pub/err") | grep -m1 -E "^(created|updated|failed)$tab" || true
+          }
+          if [ -z "$why" ]; then
+            chmod +x "$bin"
+            line=$(publish "${attach[@]}")
+            status=${line%%"$tab"*} reason=$(printf '%s' "$line" | cut -f5)
+            if [ "$status" != created ] && [ "$status" != updated ] && [ "${#attach[@]}" -gt 0 ]; then
+              # Nothing saved, most likely the screenshot uploads: the text alone.
+              echo "::warning::publishing with screenshots failed (${reason:-$(head -c 300 "$pub/err")}); publishing the text alone"
+              line=$(publish)
+              status=${line%%"$tab"*} reason=$(printf '%s' "$line" | cut -f5)
+            fi
+            if [ "$status" = created ] || [ "$status" = updated ]; then
+              echo "Report published ($status) with $(( ${#attach[@]} / 2 )) screenshot(s) offered"
+              [ -z "$reason" ] || echo "::warning::published, but: $reason"
+              # DECKHAND_PR_REVIEWS=true: the report's verdict also becomes a
+              # formal review from rebase-deckhand[bot], so it shows under
+              # Reviewers. Only the report's last non-empty line counts,
+              # exactly as the review request asks for it, and the body is
+              # fixed text: the reasoning stays in the artifact. It approves
+              # only the commit the agent started on, still the head, with no
+              # commit of its own on the PR; otherwise it is a comment. No
+              # review on a PR the App opened (GitHub refuses self-review) or
+              # without a verdict line. A changes-requested review stays until
+              # dismissed or followed by an approval.
+              if [ "$REVIEWS" = true ] && [ "$PR_AUTHOR" != "rebase-deckhand[bot]" ]; then
+                last=$(grep -v '^[[:space:]]*$' "$pub/report.md" | tail -n 1 | sed 's/[[:space:]]*$//' || true)
+                case "$last" in
+                  "Verdict: safe to merge") event=APPROVE text="safe to merge" ;;
+                  "Verdict: needs a human"*) event=REQUEST_CHANGES text="needs a human" ;;
+                  *) event="" ;;
+                esac
+                if [ "$event" = APPROVE ]; then
+                  own=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/commits?per_page=100" \
+                          --jq '[.[] | select(.author.login == "rebase-deckhand[bot]" or .author.login == "claude[bot]")] | length' || echo 1)
+                  if [ "$sha" != "$HEAD_BEFORE" ] || [ "$own" != 0 ]; then
+                    event=COMMENT text="safe to merge, but not approved: the PR has commits by the agent or changed during the review"
+                  fi
+                fi
+                if [ -n "$event" ]; then
+                  body="**Verdict:** $text"$'\n\n'"The full review is in this PR's [Artifacts tab]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$NUMBER/artifacts) (deckhand-report, commit ${sha:0:7})."
+                  gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews" -f event="$event" -f commit_id="$sha" -f body="$body" --jq '"review: \(.state)"' ||
+                    echo "::warning::the formal review could not be submitted"
+                else
+                  echo "No verdict line at the end of the report: no formal review"
+                fi
+              fi
+            else
+              why="publishing failed: ${reason:-$(head -c 300 "$pub/err")}"
+            fi
+          fi
+          if [ -n "$why" ]; then
+            # Not lost: the run's summary keeps the text (the agent's comment
+            # points at the Artifacts tab, so say where it went).
+            echo "::warning::the report is not in the Artifacts tab ($why); its text is in this run's summary"
+            cat "$pub/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          rm -rf "$pub"
+
       - name: Out of the night queue
         if: always() && github.event_name == 'issues'
         env:
@@ -519,6 +677,9 @@ jobs:
             gh label create agent-failed -R "$GITHUB_REPOSITORY" --color B60205 \
               --description "A night queue run did not finish; add agent to retry" 2>/dev/null || true
             gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label agent-failed
+          else
+            # A retry that succeeded clears an earlier failure.
+            gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --remove-label agent-failed >/dev/null 2>&1 || true
           fi
 
   publish:
