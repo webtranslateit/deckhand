@@ -470,9 +470,12 @@ jobs:
           # editing .git (the steps after Claude run git with tokens, and
           # also check .git/config is unchanged), destructive or interactive
           # bin/rails tasks, Kamal, gem publishing.
+          # The turn limit only catches a runaway loop: the job's
+          # timeout-minutes is what bounds a run. The action fails a run that
+          # finished its work but took more turns than this.
           claude_args: >-
             --model claude-opus-5-5
-            --max-turns 300
+            --max-turns 2000
             --permission-mode auto
             ${{ inputs.siblings != '' && '--add-dir ../siblings' || '' }}
             --allowedTools "Task,Edit(./**),Write(./**),Edit(../siblings/**),Write(../siblings/**),Bash(mise exec -- bin/rails test:*),Bash(mise exec -- bin/rails generate:*),Bash(mise exec -- bin/rails db:migrate:*),Bash(mise exec -- bin/rails db:rollback:*),Bash(mise exec -- bin/rails db:test:prepare:*),Bash(mise exec -- bin/rails routes:*),Bash(mise exec -- bin/rails tailwindcss:build:*),Bash(mise exec -- bundle exec rake:*),Bash(mise exec -- bundle exec rspec:*),Bash(mise exec -- bundle exec ruby -Itest:*),Bash(mise exec -- bundle exec rubocop:*),Bash(mise exec -- bin/rubocop:*),Bash(mise exec -- bundle install:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)${{ steps.prompt.outputs.tools }}${{ inputs.allowed_tools != '' && format(',{0}', inputs.allowed_tools) || '' }}"
